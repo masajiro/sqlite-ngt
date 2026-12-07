@@ -1,0 +1,24 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index db42731..b3ca45a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -9,8 +9,17 @@ if(CMAKE_VERSION VERSION_GREATER "3.8")
+     check_ipo_supported(RESULT LTO_SUPPORTED OUTPUT LTO_ERROR)
+ endif()         
+ if(LTO_SUPPORTED)
+-    message(STATUS "LTO enabled")
+-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
++    # LTO is disabled by default: g++ 15 on aarch64 hits "internal compiler
++    # error: original not compressed with zstd" when linking external
++    # programs against the LTO-built static library.  Override with
++    # -DNGT_ENABLE_LTO=ON if your toolchain handles it.
++    option(NGT_ENABLE_LTO "Enable link time optimization" OFF)
++    if(NGT_ENABLE_LTO)
++        message(STATUS "LTO enabled")
++        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
++    else()
++        message(STATUS "LTO disabled (NGT_ENABLE_LTO=OFF)")
++    endif()
+ else()
+     message(STATUS "LTO not supported: ${LTO_ERROR}")
+ endif()

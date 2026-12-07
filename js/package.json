@@ -1,0 +1,27 @@
+{
+  "name": "sqlite-ngt",
+  "version": "0.0.0",
+  "description": "NGT vector search for SQLite as a loadable extension",
+  "license": "MIT",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "keywords": [
+    "sqlite",
+    "vector-search",
+    "ann",
+    "knn",
+    "ngt",
+    "embeddings"
+  ]
+}
