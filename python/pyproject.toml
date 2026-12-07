@@ -7,7 +7,7 @@ name = "sqlite-ngt"
 # Keep in sync with SQLITE_NGT_VERSION in src/sqlite3_ngt.cpp (bump both in the
 # same commit; the extension binary inside the wheel reports the same
 # version through ngt_version()).
-version = "0.0.0"
+version = "0.1.0"
 description = "NGT vector search for SQLite as a loadable extension"
 readme = "DESCRIPTION.md"
 license = {text = "MIT"}

@@ -12,7 +12,7 @@ const { load, version } = require('sqlite-ngt');
 const Database = require('better-sqlite3');   // npm i better-sqlite3
 
 const db = load(new Database('app.db'));
-console.log(version(db));                     // sqlite-ngt 0.0.0 (NGT 2.9.2)
+console.log(version(db));                     // sqlite-ngt 0.1.0 (NGT 2.9.2)
 
 db.exec('CREATE VIRTUAL TABLE items USING ngt(dim=100, optimize=1)');
 db.prepare('INSERT INTO items(rowid, vec) VALUES (?, ?)').run(1, vec);

@@ -1,0 +1,304 @@
+name: build
+
+# Builds the extension and Python wheels on all supported platforms and
+# runs the test suite + a wheel smoke test.  The release job publishes a
+# GitHub release when the run is for a v* tag.
+#
+# The PyPI publish job is prepared but commented out: it needs PyPI trusted
+# publishing (or a PYPI_API_TOKEN secret) and a check that PyPI accepts the
+# manylinux_2_39 wheel tag (see the commented job at the bottom).
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            raw-name: ngt-linux-x86_64.so
+            best-effort: false
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            raw-name: ngt-linux-aarch64.so
+            best-effort: false
+          # Best effort: the OpenMP/BLAS link line for brew's keg-only
+          # packages is untested; failures here must not block the Linux
+          # wheels.  (macos-14 runners were retired 2026-11-02; macos-15 is
+          # the Apple Silicon successor.)
+          - name: macos-arm64
+            os: macos-15
+            raw-name: ngt-macos-arm64.dylib
+            best-effort: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.best-effort == true }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # patchelf: js/build_npm.sh rewrites the repaired wheel's RPATH
+          # when staging the vendored libraries into the npm tarball
+          # (No BLAS: NGT is built with NGT_QBG_DISABLED=ON.)
+          sudo apt-get install -y g++ cmake patchelf
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libomp
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build the extension (Linux)
+        if: runner.os == 'Linux'
+        run: make -j2 ngt.so
+
+      # macOS: OpenMP is not part of the OS; clang needs -Xpreprocessor and
+      # the brew libomp paths (see the Makefile LIBS comment).  brew's
+      # libomp is keg-only, so NGT's find_package(OpenMP) needs the hints
+      # in NGT_CMAKE_EXTRA as well.
+      - name: Build the extension (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          LIBOMP="$(brew --prefix libomp)"
+          make ngt.so \
+            CXX=clang++ \
+            CXXFLAGS="-O2 -fPIC -std=gnu++17 -Xpreprocessor -fopenmp -I$LIBOMP/include -Wall -Wno-unused-parameter" \
+            LDFLAGS="-undefined dynamic_lookup" \
+            LIBS="-lomp -L$LIBOMP/lib -lpthread -lm" \
+            NGT_CMAKE_EXTRA="-DOpenMP_C_FLAGS='-Xpreprocessor -fopenmp -I$LIBOMP/include' -DOpenMP_CXX_FLAGS='-Xpreprocessor -fopenmp -I$LIBOMP/include' -DOpenMP_C_LIB_NAMES=libomp -DOpenMP_CXX_LIB_NAMES=libomp -DOpenMP_libomp_LIBRARY=$LIBOMP/lib/libomp.dylib"
+
+      - name: Run the test suite
+        run: |
+          # Build both binaries first (the shell needs the amalgamation).
+          make -j2 ngt.so sqlite3
+          # Fail fast in CI: the first failure aborts so the full log is
+          # available immediately instead of after a hours-long crawl.
+          NGT_TEST_FAILFAST=1 make -j2 test
+
+      - name: Build and repair the wheel
+        run: |
+          python3 -m pip install --quiet --upgrade build wheel
+          ./python/build_wheel.sh --no-build
+          mkdir -p python/wheelhouse
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python3 -m pip install --quiet auditwheel
+            # vendors libgomp into the wheel and retags it
+            # to a PyPI-compliant manylinux_2_39_{x86_64,aarch64}
+            python3 -m auditwheel repair --plat "manylinux_2_39_$(uname -m)" \
+              --wheel-dir python/wheelhouse python/dist/*.whl
+          else
+            cp python/dist/*.whl python/wheelhouse/
+          fi
+          ls -la python/wheelhouse/
+
+      - name: Smoke test the wheel
+        run: |
+          python3 -m venv /tmp/wheeltest
+          /tmp/wheeltest/bin/pip install --quiet python/wheelhouse/*.whl apsw
+          NGTDIR=$(/tmp/wheeltest/bin/python -c \
+            'import sqlite_ngt, os; print(os.path.dirname(sqlite_ngt.__file__))')
+          ./sqlite3 :memory: ".load $NGTDIR/ngt.so" "SELECT ngt_version();"
+          # Per-statement progress so a crash localizes itself.
+          cat > /tmp/wheel_smoke.py <<'EOF'
+          import struct, sqlite_ngt, apsw
+
+          conn = apsw.Connection(":memory:")
+          sqlite_ngt.load(conn)
+          print("1 load ok:", sqlite_ngt.version(conn), flush=True)
+          cur = conn.cursor()
+          cur.execute("CREATE VIRTUAL TABLE items USING ngt(dim=2, optimize=1)")
+          print("2 create ok", flush=True)
+          for i in range(1, 11):
+              cur.execute("INSERT INTO items(rowid, vec) VALUES (?, ?)",
+                          (i, "[%d, %d]" % (i, i + 1)))
+          print("3 inserts ok", flush=True)
+          # JSON-text binding
+          got = cur.execute("SELECT rowid FROM items(?, '{K: 1, epsilon: 0.3}')",
+                            ("[5, 6]",)).fetchall()
+          print("4 text select ok:", got, flush=True)
+          assert got == [(5,)], got
+          # float32 blob binding
+          blob = struct.pack("2f", 5.0, 6.0)
+          got = cur.execute("SELECT rowid FROM items(?, '{K: 1, epsilon: 0.3}')",
+                            (blob,)).fetchall()
+          print("5 blob select ok:", got, flush=True)
+          assert got == [(5,)], got
+          print("wheel smoke test OK")
+          EOF
+          /tmp/wheeltest/bin/python /tmp/wheel_smoke.py
+
+      # The npm tarball stages the extension binary (and, on Linux, the
+      # vendored runtime libraries) out of the repaired wheel.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Package the npm tarball
+        run: |
+          python3 -c \
+            "import zipfile, glob; zipfile.ZipFile(glob.glob('python/wheelhouse/*.whl')[0]).extractall('/tmp/wheelx')"
+          # auditwheel vendors the runtime libraries at the wheel root
+          # (sqlite_ngt.libs/) rather than inside the package; move them
+          # into the package as .libs/ so the tarball stages them next to
+          # the binary (build_npm.sh rewrites the RPATH to $ORIGIN/.libs).
+          if [ -d /tmp/wheelx/sqlite_ngt.libs ]; then
+            cp -r /tmp/wheelx/sqlite_ngt.libs /tmp/wheelx/sqlite_ngt/.libs
+          fi
+          ./js/build_npm.sh --no-build --src /tmp/wheelx/sqlite_ngt
+
+      - name: Smoke test the npm package
+        run: |
+          mkdir -p /tmp/npmtest
+          cd /tmp/npmtest
+          npm init -y >/dev/null
+          TGZ=$(ls "$GITHUB_WORKSPACE"/js/sqlite-ngt-*.tgz)
+          npm install --no-audit --no-fund "$TGZ" better-sqlite3
+          node "$GITHUB_WORKSPACE/test/npm-smoke.js" better-sqlite3
+          node "$GITHUB_WORKSPACE/test/npm-smoke.js" node:sqlite
+
+      - name: Collect the raw extension binary
+        run: |
+          mkdir -p raw
+          cp ngt.so raw/${{ matrix.raw-name }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            python/wheelhouse/*.whl
+            js/*.tgz
+            raw/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check the tag matches the package version
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PYVER=$(python3 -c \
+            "import tomllib; print(tomllib.load(open('python/pyproject.toml','rb'))['project']['version'])")
+          JSVER=$(python3 -c "import json; print(json.load(open('js/package.json'))['version'])")
+          EXTV=$(grep -oP '#define SQLITE_NGT_VERSION "\K[^"]+' src/sqlite3_ngt.cpp)
+          echo "tag=$TAG pyproject=$PYVER npm=$JSVER extension=$EXTV"
+          [ "$TAG" = "$PYVER" ] || { echo "::error::tag v$TAG != pyproject version $PYVER"; exit 1; }
+          [ "$TAG" = "$JSVER" ] || { echo "::error::tag v$TAG != npm version $JSVER"; exit 1; }
+          [ "$TAG" = "$EXTV" ] || { echo "::error::tag v$TAG != extension version $EXTV"; exit 1; }
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          # upload-artifact keeps the paths relative to the workspace root
+          # (python/wheelhouse, js, raw) inside each artifact, and
+          # download-artifact's merge-multiple preserves that structure
+          # under dist/, so match the nested layout.
+          files: |
+            dist/python/wheelhouse/*.whl
+            dist/js/*.tgz
+            dist/raw/*.so
+            dist/raw/*.dylib
+          body: |
+            Prebuilt binaries for sqlite-ngt ${{ github.ref_name }}.
+
+            ## Python wheels
+
+            | file | platform |
+            |------|----------|
+            | `sqlite_ngt-*-manylinux_2_39_x86_64.whl` | Linux x86_64, glibc >= 2.39 (Ubuntu 24.04+, Debian 13+, Fedora 40+) |
+            | `sqlite_ngt-*-manylinux_2_39_aarch64.whl` | Linux aarch64, same baseline |
+            | `sqlite_ngt-*-macosx_11_0_arm64.whl` | macOS 11+, Apple Silicon |
+
+            ```sh
+            pip install <wheel-file> apsw
+            ```
+            ```python
+            import apsw, sqlite_ngt
+            conn = apsw.Connection("app.db")
+            sqlite_ngt.load(conn)
+            ```
+
+            Linux wheels vendor their runtime library (libgomp) — no system
+            packages required.  The macOS wheel expects
+            `brew install libomp` on the target machine.
+
+            ## Node.js
+
+            ```sh
+            npm install ./sqlite-ngt-<version>.tgz better-sqlite3
+            ```
+            ```js
+            const { load } = require('sqlite-ngt');
+            load(require('better-sqlite3')('app.db'));
+            ```
+
+            Also works with the built-in `node:sqlite` (Node >= 22.13,
+            created with `new DatabaseSync(path, { allowExtension: true })`).
+            Linux tarballs vendor their runtime library (libgomp); macOS
+            needs `brew install libomp`.
+
+            ## Raw extension binaries
+
+            `ngt-linux-*.so` / `ngt-macos-*.dylib` are the bare extension for
+            use without Python.  They need the OpenMP runtime on the target
+            machine (Linux: libgomp via the package manager; macOS:
+            `brew install libomp`).  The file
+            name is not `ngt`, so pass the entry point explicitly:
+
+            ```sh
+            sqlite3 test.db ".load ./ngt-linux-x86_64.so sqlite3_ngt_init"
+            ```
+            ```python
+            conn.loadextension("./ngt-linux-aarch64.so", "sqlite3_ngt_init")
+            ```
+
+  # Uncomment once PyPI trusted publishing is configured for this repo (and
+  # PyPI acceptance of the manylinux_2_39 tag has been verified; if rejected,
+  # repair to an older policy such as manylinux_2_28 from a matching
+  # container instead).
+  #
+  # publish-pypi:
+  #   if: startsWith(github.ref, 'refs/tags/v')
+  #   needs: release
+  #   runs-on: ubuntu-24.04
+  #   environment: pypi
+  #   permissions:
+  #     id-token: write
+  #   steps:
+  #     - uses: actions/download-artifact@v4
+  #       with:
+  #         path: dist
+  #         merge-multiple: true
+  #     - uses: pypa/gh-action-pypi-publish@release/v1
