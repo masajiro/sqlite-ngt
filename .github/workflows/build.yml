@@ -2,11 +2,12 @@ name: build
 
 # Builds the extension and Python wheels on all supported platforms and
 # runs the test suite + a wheel smoke test.  The release job publishes a
-# GitHub release when the run is for a v* tag.
-#
-# The PyPI publish job is prepared but commented out: it needs PyPI trusted
-# publishing (or a PYPI_API_TOKEN secret) and a check that PyPI accepts the
-# manylinux_2_39 wheel tag (see the commented job at the bottom).
+# GitHub release when the run is for a v* tag; the npm tarball is then
+# assembled from the per-platform build artifacts so one tarball bundles
+# every supported platform.  On a tag run the wheels are also published
+# to PyPI via trusted publishing (publish-pypi job).  An npm-registry
+# publish job is prepared but commented out (needs an npm account and
+# trusted publishing setup; see the comment at the bottom).
 
 on:
   push:
@@ -178,12 +179,16 @@ jobs:
           mkdir -p raw
           cp ngt.so raw/${{ matrix.raw-name }}
 
+      # Upload the staged per-platform binary (js/bin/<platform>/) rather
+      # than the tarball: the release job merges all platforms into a
+      # single tarball, and same-named tarballs from different matrix jobs
+      # would overwrite each other in the merged artifact download.
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
           path: |
             python/wheelhouse/*.whl
-            js/*.tgz
+            js/bin
             raw/*
           if-no-files-found: error
 
@@ -217,6 +222,38 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # The matrix jobs stage their platform binary into js/bin/<platform>/
+      # and upload it as an artifact; merge them here so ONE tarball
+      # bundles every supported platform (the loader picks the matching
+      # one at require time).
+      - name: Assemble and pack the npm tarball
+        run: |
+          mkdir -p js/bin
+          cp -r dist/js/bin/. js/bin/
+          ./js/build_npm.sh --pack-only
+          mkdir -p dist/js
+          cp js/sqlite-ngt-*.tgz dist/js/
+
+      # Fail the release if a Linux platform failed to stage (the tarball
+      # would silently not support it).  macOS is best-effort in the build
+      # matrix, so a missing darwin binary only warns.
+      - name: Verify the tarball bundles every platform
+        run: |
+          T=$(ls js/sqlite-ngt-*.tgz)
+          tar -tzf "$T" | grep -q 'bin/linux-x64/ngt.so' \
+            || { echo "::error::$T is missing bin/linux-x64/ngt.so"; exit 1; }
+          tar -tzf "$T" | grep -q 'bin/linux-arm64/ngt.so' \
+            || { echo "::error::$T is missing bin/linux-arm64/ngt.so"; exit 1; }
+          if tar -tzf "$T" | grep -q 'bin/darwin-arm64/ngt.dylib'; then
+            echo "bundled: $(tar -tzf "$T" | grep -o 'bin/[^/]*/' | sort -u | tr '\n' ' ')"
+          else
+            echo "::warning::$T is missing bin/darwin-arm64/ngt.dylib (the best-effort macOS build may have failed)"
+          fi
+
       - uses: softprops/action-gh-release@v2
         with:
           fail_on_unmatched_files: true
@@ -240,6 +277,9 @@ jobs:
             | `sqlite_ngt-*-manylinux_2_39_x86_64.whl` | Linux x86_64, glibc >= 2.39 (Ubuntu 24.04+, Debian 13+, Fedora 40+) |
             | `sqlite_ngt-*-manylinux_2_39_aarch64.whl` | Linux aarch64, same baseline |
             | `sqlite_ngt-*-macosx_11_0_arm64.whl` | macOS 11+, Apple Silicon |
+
+            The x86_64 Linux wheels require an AVX2-capable CPU (Intel
+            Haswell, 2013, or newer).
 
             ```sh
             pip install <wheel-file> apsw
@@ -266,15 +306,19 @@ jobs:
 
             Also works with the built-in `node:sqlite` (Node >= 22.13,
             created with `new DatabaseSync(path, { allowExtension: true })`).
-            Linux tarballs vendor their runtime library (libgomp); macOS
-            needs `brew install libomp`.
+            The tarball bundles the prebuilt extension for every supported
+            platform (Linux x86_64 / aarch64, macOS Apple Silicon) and the
+            loader picks the one matching the running platform.  The Linux
+            binaries vendor their runtime library (libgomp); macOS needs
+            `brew install libomp`.
 
             ## Raw extension binaries
 
             `ngt-linux-*.so` / `ngt-macos-*.dylib` are the bare extension for
-            use without Python.  They need the OpenMP runtime on the target
-            machine (Linux: libgomp via the package manager; macOS:
-            `brew install libomp`).  The file
+            use without Python.  The x86_64 binaries require an AVX2-capable
+            CPU (Intel Haswell, 2013, or newer).  They need the OpenMP
+            runtime on the target machine (Linux: libgomp via the package
+            manager; macOS: `brew install libomp`).  The file
             name is not `ngt`, so pass the entry point explicitly:
 
             ```sh
@@ -284,21 +328,50 @@ jobs:
             conn.loadextension("./ngt-linux-aarch64.so", "sqlite3_ngt_init")
             ```
 
-  # Uncomment once PyPI trusted publishing is configured for this repo (and
-  # PyPI acceptance of the manylinux_2_39 tag has been verified; if rejected,
-  # repair to an older policy such as manylinux_2_28 from a matching
-  # container instead).
+  # Publishes the wheels to PyPI with trusted publishing (no stored
+  # token).  One-time setup required before the next tag push:
+  #   1. a GitHub environment named "pypi" on this repository
+  #      (Settings -> Environments),
+  #   2. a PyPI "pending publisher" for owner/repository/workflow/
+  #      environment = masajiro/sqlite-ngt / build.yml / pypi
+  #      (pypi.org -> Account settings -> Publishing).
+  # The index accepts the manylinux_2_39 platform tags (PEP 600 tags are
+  # validated by shape, not against a glibc whitelist).
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/python/wheelhouse
+
+  # Prepared but commented out: publishing to the npm registry needs an
+  # npmjs.com account with this repository registered as a trusted
+  # publisher (workflow build.yml, environment npm; OIDC, so npm >= 11.5.0
+  # — hence node 24) and a GitHub environment named "npm".  Uncomment
+  # once configured.
   #
-  # publish-pypi:
+  # publish-npm:
   #   if: startsWith(github.ref, 'refs/tags/v')
   #   needs: release
   #   runs-on: ubuntu-24.04
-  #   environment: pypi
+  #   environment: npm
   #   permissions:
   #     id-token: write
   #   steps:
+  #     - uses: actions/setup-node@v4
+  #       with:
+  #         node-version: '24'
   #     - uses: actions/download-artifact@v4
   #       with:
   #         path: dist
   #         merge-multiple: true
-  #     - uses: pypa/gh-action-pypi-publish@release/v1
+  #     - run: npm publish dist/js/sqlite-ngt-*.tgz

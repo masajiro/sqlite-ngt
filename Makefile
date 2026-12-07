@@ -32,21 +32,31 @@ NGT_CXXFLAGS := -I$(NGT_DIR)/lib -I$(NGT_DIR)/build/lib -I$(SQLITE_AMALG)
 NGT_CMAKE_EXTRA ?=
 
 # x86_64 only: the extension TU must share NGT's MemoryCache family.
-# NGT's static library is built by its own cmake with -march=native, so on
-# an AVX2-capable x86_64 host it allocates via the X86 MemoryCache
-# (PrimitiveComparatorX86.h: 0xAB/0xCD marker + walk-back free).  An
-# extension TU compiled without -mavx2 falls into the NoArch MemoryCache
-# (plain new[]/delete[]), and with NGT_FLAT_OBJECT_REPOSITORY=ON
+# NGT's static library is built by its own cmake pinned to the AVX2 ISA
+# (-march=haswell via NGT_AVX2=ON below), so it allocates via the X86
+# MemoryCache (PrimitiveComparatorX86.h: 0xAB/0xCD marker + walk-back
+# free).  An extension TU compiled without -mavx2 falls into the NoArch
+# MemoryCache (plain new[]/delete[]), and with NGT_FLAT_OBJECT_REPOSITORY=ON
 # Index::insert (a template instantiated in this TU) then frees an
 # X86-aligned pointer through plain delete[] -- glibc reads the 0xCD fill
 # as a chunk header and SEGVs in arena_for_chunk.  -mavx2 puts the
 # extension TU in the same family (-mavx alone is not enough: the
 # defines.h cascade needs __AVX2__).  No effect on aarch64 / macOS arm64
 # (NEON is unconditional there; both TUs already match).  Requires an
-# AVX2-capable CPU, like NGT's own -march=native does; override with
-# NGT_EXT_ARCH= if ever needed.  See docs/decisions.md (#15).
+# AVX2-capable (Haswell 2013+) CPU.  The ISA is pinned on both sides
+# instead of NGT's default -march=native, which bakes whatever the build
+# machine supports (up to AVX-512 on newer runners) into the shipped
+# binaries and would SIGILL on older CPUs.  Override with NGT_EXT_ARCH=
+# and/or NGT_CMAKE_EXTRA= if ever needed.  See docs/decisions.md
+# (#15, #27).
 ifeq ($(shell uname -m),x86_64)
 NGT_EXT_ARCH ?= -mavx2
+# Pin NGT itself to AVX2: its cmake then uses -O3 -ffast-math
+# -march=haswell -DNDEBUG instead of the default -O3 -ffast-math
+# -march=native (verified: the generated flags.make contains haswell and
+# no native; NGT_MARCH_NATIVE_DISABLED=ON alone would also drop -O3 /
+# -ffast-math, so it is not used).
+NGT_CMAKE_EXTRA += -DNGT_AVX2=ON
 endif
 
 .PHONY: all libngt sqlite3 test wheel npm-pack clean
@@ -66,13 +76,14 @@ libngt:
 
 # NGT_FLAT_OBJECT_REPOSITORY=ON (restored to the ngt-local.patch default):
 # the 2026-12-04 x86_64 SEGV was never the flat repository itself but a
-# per-TU MemoryCache mismatch -- NGT's static library (cmake -march=native)
-# allocates with the X86 marker MemoryCache while an extension TU built
-# without -mavx2 frees via the NoArch plain delete[].  NGT_EXT_ARCH above
-# aligns the extension TU to the same family, which removes the crash with
-# NGT left completely untouched (verified on an x86_64 VM: minimal repro
-# green, 200-vector smoke green incl. reopen).  See docs/decisions.md
-# (#15) for the full diagnosis.
+# per-TU MemoryCache mismatch -- NGT's static library (built then with its
+# default -march=native; pinned to -march=haswell via NGT_AVX2=ON since
+# #27) allocates with the X86 marker MemoryCache while an extension TU
+# built without -mavx2 frees via the NoArch plain delete[].  NGT_EXT_ARCH
+# above aligns the extension TU to the same family, which removes the
+# crash with NGT left completely untouched (verified on an x86_64 VM:
+# minimal repro green, 200-vector smoke green incl. reopen).  See
+# docs/decisions.md (#15) for the full diagnosis.
 	cd $(NGT_DIR)/build && cmake .. -DBUILD_SHARED_LIBS=OFF \
 	  -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
 	  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF -DNGT_QBG_DISABLED=ON \

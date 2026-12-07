@@ -2,7 +2,7 @@
 # Stage the extension binary into js/bin/<platform>/ and pack the npm
 # package.
 #
-#   js/build_npm.sh [--no-build] [--src DIR]
+#   js/build_npm.sh [--no-build] [--src DIR] [--pack-only]
 #
 #     --no-build   reuse the existing ngt.so (e.g. in CI after a separate
 #                  build step with platform-specific flags)
@@ -11,6 +11,10 @@
 #                  .libs/ directory (the repaired Linux wheels carry the
 #                  vendored openblas/gfortran/libgomp there, whose $ORIGIN
 #                  RPATH keeps working when copied next to the binary)
+#     --pack-only  stage nothing; pack the already-staged js/bin/ tree
+#                  as-is.  Used by the CI release job, which assembles
+#                  js/bin/ from the per-platform build artifacts so the
+#                  single tarball bundles every supported platform.
 #
 # Output: js/sqlite-ngt-<version>.tgz
 # Requires: node/npm on PATH; patchelf when staging a repaired Linux wheel
@@ -19,15 +23,31 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 NO_BUILD=0
+PACK_ONLY=0
 SRC=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) NO_BUILD=1 ;;
+    --pack-only) PACK_ONLY=1 ;;
     --src) SRC="$2"; shift ;;
-    *) echo "usage: $0 [--no-build] [--src DIR]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--no-build] [--src DIR] [--pack-only]" >&2; exit 2 ;;
   esac
   shift
 done
+
+if [ "$PACK_ONLY" -eq 1 ]; then
+  if [ -n "$SRC" ]; then
+    echo "build_npm.sh: --pack-only and --src are mutually exclusive" >&2
+    exit 1
+  fi
+  if [ ! -d js/bin ]; then
+    echo "build_npm.sh: --pack-only requires a staged js/bin/" >&2
+    exit 1
+  fi
+  ( cd js && npm pack --pack-destination . >/dev/null )
+  ls js/sqlite-ngt-*.tgz
+  exit 0
+fi
 
 if [ -n "$SRC" ]; then
   SRC="$(cd "$SRC" && pwd)"

@@ -142,7 +142,7 @@ SQLITE_EXTENSION_INIT1
 #include <unistd.h>
 
 #ifndef SQLITE_NGT_VERSION
-#define SQLITE_NGT_VERSION "0.1.0"
+#define SQLITE_NGT_VERSION "0.1.1"
 #endif
 
 static int ngtInitCommon(sqlite3 *db, void *pAux, int argc, const char *const *argv,

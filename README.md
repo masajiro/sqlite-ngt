@@ -33,8 +33,8 @@ SELECT rowid, distance FROM items
 ## Install
 
 CI builds Python wheels with the prebuilt extension for Linux (x86_64,
-aarch64) and macOS (arm64) on every push and for each `v*` tag (the wheels
-are attached to the GitHub Release; they are not on PyPI yet):
+aarch64) and macOS (arm64) for each `v*` tag (the wheels are attached to
+the GitHub Release and published to PyPI):
 
 ```sh
 pip install apsw sqlite_ngt-<version>-<platform>.whl   # apsw recommended
@@ -55,7 +55,8 @@ rows = cur.execute("SELECT rowid FROM items(?, '{K: 10, epsilon: 0.3}')",
 
 Vectors are JSON-array text or raw float32 blobs.  Linux wheels vendor their
 runtime library (libgomp); the macOS wheel expects `brew install libomp` on
-the target machine.  Releases also carry
+the target machine.  The x86_64 builds (wheel and bare binary) require an
+AVX2-capable CPU — Intel Haswell, 2013, or newer.  Releases also carry
 the bare extension binaries (`ngt-linux-*.so`, `ngt-macos-*.dylib`) for use
 without Python — those need the OpenMP runtime and the entry point passed
 explicitly (see the release notes).
@@ -64,7 +65,10 @@ explicitly (see the release notes).
 
 The release tarball `sqlite-ngt-<version>.tgz` is an npm package with the
 same loader pattern (works with better-sqlite3 and the built-in
-`node:sqlite`; not on the npm registry yet):
+`node:sqlite`; not on the npm registry yet).  It bundles the prebuilt
+extension for every supported platform — Linux x86_64/aarch64 and macOS
+Apple Silicon — and the loader picks the one matching the running
+platform:
 
 ```sh
 npm install ./sqlite-ngt-<version>.tgz better-sqlite3
