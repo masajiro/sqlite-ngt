@@ -1,28 +1,57 @@
 name: build
 
-# Builds the extension and Python wheels on all supported platforms and
-# runs the test suite + a wheel smoke test.  The release job publishes a
-# GitHub release when the run is for a v* tag; the npm tarball is then
-# assembled from the per-platform build artifacts so one tarball bundles
-# every supported platform.  On a tag run the wheels are also published
-# to PyPI via trusted publishing (publish-pypi job).  An npm-registry
-# publish job is prepared but commented out (needs an npm account and
-# trusted publishing setup; see the comment at the bottom).
+# Builds the extension, the wheels and the npm tarball on all supported
+# platforms and publishes them with an artifact promotion flow.
+#
+# Tag push (v*): builds and tests on every platform, assembles the
+# all-platform npm tarball, checks the tag against the package versions,
+# uploads the wheels to TestPyPI for a real install rehearsal, and keeps
+# everything as workflow artifacts.  Nothing reaches PyPI yet and no
+# GitHub release is created.
+#
+# GitHub release (created manually after the rehearsal looks good): does
+# NOT rebuild.  It finds the successful tag-push run for the same tag,
+# downloads its artifacts, runs twine check, uploads those exact wheels
+# to PyPI, and attaches the rehearsed wheels, tarball and raw binaries
+# to the release — so the published binaries are the ones that were
+# rehearsed on TestPyPI, not a fresh rebuild.
+#
+# workflow_dispatch: without a tag input, rehearses the build only
+# (nothing is published).  With a tag input, rehearses the promotion
+# path for that tag (find run + download + twine check) without
+# uploading anything.
+#
+# Secrets: SQLITE_NGT_TESTPYPI_TOKEN (a test.pypi.org API token; that
+# account is separate from pypi.org) and SQLITE_NGT_PYPI_TOKEN (a
+# pypi.org API token).  Artifact promotion requires the tag-push run's
+# artifacts to still exist (90-day default retention); if they expired,
+# re-push the tag to rebuild.
 
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of the tag-push run to rehearse the promotion for (e.g. v0.1.0)"
+        required: false
+        default: ""
   push:
-    tags:
-      - 'v*'
+    tags: ["v*"]
+  release:
+    types: [published]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || github.ref_name }}
+  # A run must never be cancelled by a later run for the same tag:
+  # creating the release while the tag-push run is still going has to
+  # queue the promotion run behind it, not kill the run it promotes.
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -180,7 +209,7 @@ jobs:
           cp ngt.so raw/${{ matrix.raw-name }}
 
       # Upload the staged per-platform binary (js/bin/<platform>/) rather
-      # than the tarball: the release job merges all platforms into a
+      # than the tarball: the assemble-npm job merges all platforms into a
       # single tarball, and same-named tarballs from different matrix jobs
       # would overwrite each other in the merged artifact download.
       - uses: actions/upload-artifact@v4
@@ -192,12 +221,61 @@ jobs:
             raw/*
           if-no-files-found: error
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  # Merges the per-platform staged binaries into ONE npm tarball (the
+  # loader picks the matching platform at require time) and keeps it as
+  # an artifact, so the promotion path publishes exactly this tarball.
+  assemble-npm:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
     needs: build
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble and pack the npm tarball
+        run: |
+          mkdir -p js/bin
+          cp -r dist/js/bin/. js/bin/
+          ./js/build_npm.sh --pack-only
+
+      # Fail the run if a Linux platform failed to stage (the tarball
+      # would silently not support it).  macOS is best-effort in the build
+      # matrix, so a missing darwin binary only warns.
+      - name: Verify the tarball bundles every platform
+        run: |
+          T=$(ls js/sqlite-ngt-*.tgz)
+          tar -tzf "$T" | grep -q 'bin/linux-x64/ngt.so' \
+            || { echo "::error::$T is missing bin/linux-x64/ngt.so"; exit 1; }
+          tar -tzf "$T" | grep -q 'bin/linux-arm64/ngt.so' \
+            || { echo "::error::$T is missing bin/linux-arm64/ngt.so"; exit 1; }
+          if tar -tzf "$T" | grep -q 'bin/darwin-arm64/ngt.dylib'; then
+            echo "bundled: $(tar -tzf "$T" | grep -o 'bin/[^/]*/' | sort -u | tr '\n' ' ')"
+          else
+            echo "::warning::$T is missing bin/darwin-arm64/ngt.dylib (the best-effort macOS build may have failed)"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tgz
+          path: js/sqlite-ngt-*.tgz
+          if-no-files-found: error
+
+  # Tag pushes (the only "push" trigger of this workflow) rehearse the
+  # release: the wheels are uploaded to TestPyPI for a real pip install
+  # check before anything can be promoted to PyPI.
+  publish-testpypi:
+    if: github.event_name == 'push'
+    needs: [build, assemble-npm]
+    runs-on: ubuntu-24.04
+    environment: pypi-test
     steps:
       - uses: actions/checkout@v4
 
@@ -222,156 +300,241 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - uses: actions/setup-node@v4
+      - uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          node-version: '22'
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/python/wheelhouse
+          # Re-pushing the same version (e.g. after fixing a build defect)
+          # must not dead-end the flow: TestPyPI is a rehearsal, so a file
+          # that already exists there is skipped with a warning instead of
+          # failing the run.
+          skip-existing: true
+          password: ${{ secrets.SQLITE_NGT_TESTPYPI_TOKEN }}
 
-      # The matrix jobs stage their platform binary into js/bin/<platform>/
-      # and upload it as an artifact; merge them here so ONE tarball
-      # bundles every supported platform (the loader picks the matching
-      # one at require time).
-      - name: Assemble and pack the npm tarball
-        run: |
-          mkdir -p js/bin
-          cp -r dist/js/bin/. js/bin/
-          ./js/build_npm.sh --pack-only
-          mkdir -p dist/js
-          cp js/sqlite-ngt-*.tgz dist/js/
-
-      # Fail the release if a Linux platform failed to stage (the tarball
-      # would silently not support it).  macOS is best-effort in the build
-      # matrix, so a missing darwin binary only warns.
-      - name: Verify the tarball bundles every platform
-        run: |
-          T=$(ls js/sqlite-ngt-*.tgz)
-          tar -tzf "$T" | grep -q 'bin/linux-x64/ngt.so' \
-            || { echo "::error::$T is missing bin/linux-x64/ngt.so"; exit 1; }
-          tar -tzf "$T" | grep -q 'bin/linux-arm64/ngt.so' \
-            || { echo "::error::$T is missing bin/linux-arm64/ngt.so"; exit 1; }
-          if tar -tzf "$T" | grep -q 'bin/darwin-arm64/ngt.dylib'; then
-            echo "bundled: $(tar -tzf "$T" | grep -o 'bin/[^/]*/' | sort -u | tr '\n' ' ')"
-          else
-            echo "::warning::$T is missing bin/darwin-arm64/ngt.dylib (the best-effort macOS build may have failed)"
-          fi
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          # upload-artifact keeps the paths relative to the workspace root
-          # (python/wheelhouse, js, raw) inside each artifact, and
-          # download-artifact's merge-multiple preserves that structure
-          # under dist/, so match the nested layout.
-          files: |
-            dist/python/wheelhouse/*.whl
-            dist/js/*.tgz
-            dist/raw/*.so
-            dist/raw/*.dylib
-          body: |
-            Prebuilt binaries for sqlite-ngt ${{ github.ref_name }}.
-
-            ## Python wheels
-
-            | file | platform |
-            |------|----------|
-            | `sqlite_ngt-*-manylinux_2_39_x86_64.whl` | Linux x86_64, glibc >= 2.39 (Ubuntu 24.04+, Debian 13+, Fedora 40+) |
-            | `sqlite_ngt-*-manylinux_2_39_aarch64.whl` | Linux aarch64, same baseline |
-            | `sqlite_ngt-*-macosx_11_0_arm64.whl` | macOS 11+, Apple Silicon |
-
-            The x86_64 Linux wheels require an AVX2-capable CPU (Intel
-            Haswell, 2013, or newer).
-
-            ```sh
-            pip install <wheel-file> apsw
-            ```
-            ```python
-            import apsw, sqlite_ngt
-            conn = apsw.Connection("app.db")
-            sqlite_ngt.load(conn)
-            ```
-
-            Linux wheels vendor their runtime library (libgomp) — no system
-            packages required.  The macOS wheel expects
-            `brew install libomp` on the target machine.
-
-            ## Node.js
-
-            ```sh
-            npm install ./sqlite-ngt-<version>.tgz better-sqlite3
-            ```
-            ```js
-            const { load } = require('sqlite-ngt');
-            load(require('better-sqlite3')('app.db'));
-            ```
-
-            Also works with the built-in `node:sqlite` (Node >= 22.13,
-            created with `new DatabaseSync(path, { allowExtension: true })`).
-            The tarball bundles the prebuilt extension for every supported
-            platform (Linux x86_64 / aarch64, macOS Apple Silicon) and the
-            loader picks the one matching the running platform.  The Linux
-            binaries vendor their runtime library (libgomp); macOS needs
-            `brew install libomp`.
-
-            ## Raw extension binaries
-
-            `ngt-linux-*.so` / `ngt-macos-*.dylib` are the bare extension for
-            use without Python.  The x86_64 binaries require an AVX2-capable
-            CPU (Intel Haswell, 2013, or newer).  They need the OpenMP
-            runtime on the target machine (Linux: libgomp via the package
-            manager; macOS: `brew install libomp`).  The file
-            name is not `ngt`, so pass the entry point explicitly:
-
-            ```sh
-            sqlite3 test.db ".load ./ngt-linux-x86_64.so sqlite3_ngt_init"
-            ```
-            ```python
-            conn.loadextension("./ngt-linux-aarch64.so", "sqlite3_ngt_init")
-            ```
-
-  # Publishes the wheels to PyPI with trusted publishing (no stored
-  # token).  One-time setup required before the next tag push:
-  #   1. a GitHub environment named "pypi" on this repository
-  #      (Settings -> Environments),
-  #   2. a PyPI "pending publisher" for owner/repository/workflow/
-  #      environment = masajiro/sqlite-ngt / build.yml / pypi
-  #      (pypi.org -> Account settings -> Publishing).
-  # The index accepts the manylinux_2_39 platform tags (PEP 600 tags are
-  # validated by shape, not against a glibc whitelist).
-  publish-pypi:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: release
+  # workflow_dispatch with a tag input rehearses the promotion path
+  # without uploading anything: it locates the successful tag-push run
+  # for the tag, downloads its artifacts, and runs twine check exactly
+  # like promote-pypi does.  The build jobs are skipped for this kind of
+  # dispatch run.
+  rehearse-promotion:
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
     runs-on: ubuntu-24.04
-    environment: pypi
     permissions:
-      id-token: write
+      actions: read
+      contents: read
     steps:
+      - name: Find the successful tag-push run for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # No checkout in this job, so gh cannot infer the repository from
+          # a git remote; pass it explicitly.
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          RUN_ID=$(gh run list --workflow=build.yml --event=push --limit 100 \
+            --json databaseId,headBranch,conclusion,createdAt \
+            --jq "[.[] | select(.headBranch==\"$TAG\" and .conclusion==\"success\")] | sort_by(.createdAt) | reverse | .[0].databaseId")
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::No successful tag-push run found for $TAG. The artifacts must exist to rehearse the promotion."
+            exit 1
+          fi
+          echo "Promoting artifacts from run $RUN_ID"
+          echo "SOURCE_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check the artifacts with twine
+        run: |
+          pip install --quiet twine
+          ls -l dist/python/wheelhouse/ dist/js/ dist/raw/
+          twine check --strict dist/python/wheelhouse/*
+
+  # A release (created manually after the rehearsal looks good) promotes
+  # the artifacts of the successful tag-push run for the same tag.  No
+  # rebuild happens here, so the files uploaded to PyPI are exactly the
+  # binaries that were rehearsed on TestPyPI.  The wheels, the npm
+  # tarball and the raw binaries are also attached to the release, and
+  # the curated notes below are filled in when the release was created
+  # with an empty body.
+  promote-pypi:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Find the successful tag-push run for the release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # No checkout in this job, so gh cannot infer the repository from
+          # a git remote; pass it explicitly.
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          RUN_ID=$(gh run list --workflow=build.yml --event=push --limit 100 \
+            --json databaseId,headBranch,conclusion,createdAt \
+            --jq "[.[] | select(.headBranch==\"$TAG\" and .conclusion==\"success\")] | sort_by(.createdAt) | reverse | .[0].databaseId")
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::No successful tag-push run found for $TAG. The artifacts must exist to promote them; re-push the tag to rebuild."
+            exit 1
+          fi
+          echo "Promoting artifacts from run $RUN_ID"
+          echo "SOURCE_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check the artifacts with twine
+        run: |
+          pip install --quiet twine
+          ls -l dist/python/wheelhouse/ dist/js/ dist/raw/
+          twine check --strict dist/python/wheelhouse/*
+
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/python/wheelhouse
+          password: ${{ secrets.SQLITE_NGT_PYPI_TOKEN }}
+
+      - name: Attach the rehearsed files to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          FILES=""
+          for f in dist/python/wheelhouse/*.whl dist/js/*.tgz dist/raw/*.so dist/raw/*.dylib; do
+            [ -e "$f" ] && FILES="$FILES $f"
+          done
+          [ -n "$FILES" ] || { echo "::error::no release assets found in the tag-run artifacts"; exit 1; }
+          # shellcheck disable=SC2086
+          gh release upload "$TAG" $FILES --clobber
+
+      - name: Fill in the release notes when the body is empty
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          BODY=$(gh release view "$TAG" --json body --jq .body)
+          if [ -n "$BODY" ]; then
+            echo "release body already set; leaving it untouched"
+            exit 0
+          fi
+          cat > /tmp/notes.md <<'EOF'
+          Prebuilt binaries for sqlite-ngt @TAG@.
+
+          ## Python wheels
+
+          | file | platform |
+          |------|----------|
+          | `sqlite_ngt-*-manylinux_2_39_x86_64.whl` | Linux x86_64, glibc >= 2.39 (Ubuntu 24.04+, Debian 13+, Fedora 40+) |
+          | `sqlite_ngt-*-manylinux_2_39_aarch64.whl` | Linux aarch64, same baseline |
+          | `sqlite_ngt-*-macosx_11_0_arm64.whl` | macOS 11+, Apple Silicon |
+
+          The x86_64 Linux wheels require an AVX2-capable CPU (Intel
+          Haswell, 2013, or newer).
+
+          ```sh
+          pip install <wheel-file> apsw
+          ```
+          ```python
+          import apsw, sqlite_ngt
+          conn = apsw.Connection("app.db")
+          sqlite_ngt.load(conn)
+          ```
+
+          Linux wheels vendor their runtime library (libgomp) — no system
+          packages required.  The macOS wheel expects
+          `brew install libomp` on the target machine.
+
+          ## Node.js
+
+          ```sh
+          npm install ./sqlite-ngt-<version>.tgz better-sqlite3
+          ```
+          ```js
+          const { load } = require('sqlite-ngt');
+          load(require('better-sqlite3')('app.db'));
+          ```
+
+          Also works with the built-in `node:sqlite` (Node >= 22.13,
+          created with `new DatabaseSync(path, { allowExtension: true })`).
+          The tarball bundles the prebuilt extension for every supported
+          platform (Linux x86_64 / aarch64, macOS Apple Silicon) and the
+          loader picks the one matching the running platform.  The Linux
+          binaries vendor their runtime library (libgomp); macOS needs
+          `brew install libomp`.
+
+          ## Raw extension binaries
+
+          `ngt-linux-*.so` / `ngt-macos-*.dylib` are the bare extension for
+          use without Python.  The x86_64 binaries require an AVX2-capable
+          CPU (Intel Haswell, 2013, or newer).  They need the OpenMP
+          runtime on the target machine (Linux: libgomp via the package
+          manager; macOS: `brew install libomp`).  The file
+          name is not `ngt`, so pass the entry point explicitly:
+
+          ```sh
+          sqlite3 test.db ".load ./ngt-linux-x86_64.so sqlite3_ngt_init"
+          ```
+          ```python
+          conn.loadextension("./ngt-linux-aarch64.so", "sqlite3_ngt_init")
+          ```
+          EOF
+          sed -i "s/@TAG@/$TAG/g" /tmp/notes.md
+          gh release edit "$TAG" --notes-file /tmp/notes.md
 
   # Prepared but commented out: publishing to the npm registry needs an
   # npmjs.com account with this repository registered as a trusted
   # publisher (workflow build.yml, environment npm; OIDC, so npm >= 11.5.0
-  # — hence node 24) and a GitHub environment named "npm".  Uncomment
-  # once configured.
+  # — hence node 24) and a GitHub environment named "npm".  It promotes
+  # the tarball of the successful tag-push run for the release tag, the
+  # same way promote-pypi does.  Uncomment once configured.
   #
   # publish-npm:
-  #   if: startsWith(github.ref, 'refs/tags/v')
-  #   needs: release
+  #   if: github.event_name == 'release'
   #   runs-on: ubuntu-24.04
   #   environment: npm
   #   permissions:
+  #     actions: read
   #     id-token: write
   #   steps:
-  #     - uses: actions/setup-node@v4
-  #       with:
-  #         node-version: '24'
+  #     - name: Find the successful tag-push run for the release tag
+  #       env:
+  #         GH_TOKEN: ${{ github.token }}
+  #         GH_REPO: ${{ github.repository }}
+  #         TAG: ${{ github.event.release.tag_name }}
+  #       run: |
+  #         RUN_ID=$(gh run list --workflow=build.yml --event=push --limit 100 \
+  #           --json databaseId,headBranch,conclusion,createdAt \
+  #           --jq "[.[] | select(.headBranch==\"$TAG\" and .conclusion==\"success\")] | sort_by(.createdAt) | reverse | .[0].databaseId")
+  #         [ -n "$RUN_ID" ] || { echo "::error::No successful tag-push run for $TAG"; exit 1; }
+  #         echo "SOURCE_RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
   #     - uses: actions/download-artifact@v4
   #       with:
   #         path: dist
   #         merge-multiple: true
+  #         run-id: ${{ env.SOURCE_RUN_ID }}
+  #         github-token: ${{ github.token }}
+  #     - uses: actions/setup-node@v4
+  #       with:
+  #         node-version: '24'
   #     - run: npm publish dist/js/sqlite-ngt-*.tgz

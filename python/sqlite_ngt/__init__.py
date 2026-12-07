@@ -26,7 +26,7 @@ import os
 # Keep in sync with SQLITE_NGT_VERSION in src/sqlite3_ngt.cpp (bump both in the
 # same commit).  The loaded binary reports the same string through
 # ngt_version(), also exposed here via version().
-__version__ = "0.1.1"
+__version__ = "0.0.0"
 
 
 def _library_path():
