@@ -278,7 +278,7 @@ v0.7.0 (measurement-bug fix, see the note at the top).
 - `multiplier` / `radius` / `minedges` / `maxedges` stay at defaults (not
   swept) — additional knobs for tuning SNNG's pruning bounds
 
-### Choosing a configuration (200k glove-100, as of v0.8.0)
+### Choosing a configuration (200k glove-100, 2026-12)
 
 | Use case | Recommended | Performance |
 |---|---|---|
@@ -351,14 +351,14 @@ the TVF can override):
   read-heavy workloads
 - **The DB is smaller than ANNG**: re-edging sparsifies the graph
   (204.5 MB vs 212.0 MB; cache 107.9 vs 115.1 MB)
-- **Small-table caveat (fixed in v0.8.1)**: NGT's optimizer tunes the
+- **Small-table caveat (since fixed)**: NGT's optimizer tunes the
   search-side dynamic edges with sample queries; on small indexes it can
   collapse and write a "1 edge per node at every eps" property (wrongly
   answering K:1 nearest neighbors). The extension detects and repairs
   this after optimization and cache restore. The 200k numbers are
   unaffected
 
-## Additional evaluation: OSNNG — SNNG-based ONNG (v0.8.0)
+## Additional evaluation: OSNNG — SNNG-based ONNG (2026-12)
 
 `graph='osnng'`: build an SNNG, then pass it through the same
 GraphOptimizer path as `optimize=1`. The optimizer discards the object

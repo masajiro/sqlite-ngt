@@ -1,6 +1,8 @@
 # Build artifacts
 ngt.so
 sqlite3
+sqlite-ngt-cli
+build-cli/
 *.o
 *.a
 

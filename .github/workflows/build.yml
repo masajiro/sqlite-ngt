@@ -60,10 +60,12 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-24.04
             raw-name: ngt-linux-x86_64.so
+            cli-name: sqlite-ngt-cli-linux-x86_64
             best-effort: false
           - name: linux-aarch64
             os: ubuntu-24.04-arm
             raw-name: ngt-linux-aarch64.so
+            cli-name: sqlite-ngt-cli-linux-aarch64
             best-effort: false
           # Best effort: the OpenMP/BLAS link line for brew's keg-only
           # packages is untested; failures here must not block the Linux
@@ -72,6 +74,7 @@ jobs:
           - name: macos-arm64
             os: macos-15
             raw-name: ngt-macos-arm64.dylib
+            cli-name: sqlite-ngt-cli-macos-arm64
             best-effort: true
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.best-effort == true }}
@@ -112,6 +115,28 @@ jobs:
             CXXFLAGS="-O2 -fPIC -std=gnu++17 -Xpreprocessor -fopenmp -I$LIBOMP/include -Wall -Wno-unused-parameter" \
             LDFLAGS="-undefined dynamic_lookup" \
             LIBS="-lomp -L$LIBOMP/lib -lpthread -lm" \
+            NGT_CMAKE_EXTRA="-DOpenMP_C_FLAGS='-Xpreprocessor -fopenmp -I$LIBOMP/include' -DOpenMP_CXX_FLAGS='-Xpreprocessor -fopenmp -I$LIBOMP/include' -DOpenMP_C_LIB_NAMES=libomp -DOpenMP_CXX_LIB_NAMES=libomp -DOpenMP_libomp_LIBRARY=$LIBOMP/lib/libomp.dylib"
+
+      # The standalone CLI links the extension into a standard sqlite3
+      # shell with a static OpenMP runtime (see the Makefile cli target).
+      # It must exist before the test suite runs: run.sh exercises it
+      # when the binary is present.
+      - name: Build the standalone CLI (Linux)
+        if: runner.os == 'Linux'
+        run: make -j2 cli
+
+      # macOS: static libomp.a from brew (no static libc++ exists on
+      # macOS, and the system libc++ is part of the OS anyway), the same
+      # keg-only OpenMP hints for NGT's cmake as the extension build.
+      - name: Build the standalone CLI (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          LIBOMP="$(brew --prefix libomp)"
+          make cli \
+            CXX=clang++ \
+            CXXFLAGS="-O2 -std=gnu++17 -Xpreprocessor -fopenmp -I$LIBOMP/include -Wall -Wno-unused-parameter" \
+            CLI_LDFLAGS= \
+            CLI_LIBS="$LIBOMP/lib/libomp.a -lpthread -lm" \
             NGT_CMAKE_EXTRA="-DOpenMP_C_FLAGS='-Xpreprocessor -fopenmp -I$LIBOMP/include' -DOpenMP_CXX_FLAGS='-Xpreprocessor -fopenmp -I$LIBOMP/include' -DOpenMP_C_LIB_NAMES=libomp -DOpenMP_CXX_LIB_NAMES=libomp -DOpenMP_libomp_LIBRARY=$LIBOMP/lib/libomp.dylib"
 
       - name: Run the test suite
@@ -203,15 +228,21 @@ jobs:
           node "$GITHUB_WORKSPACE/test/npm-smoke.js" better-sqlite3
           node "$GITHUB_WORKSPACE/test/npm-smoke.js" node:sqlite
 
-      - name: Collect the raw extension binary
+      - name: Collect the raw binaries
         run: |
           mkdir -p raw
           cp ngt.so raw/${{ matrix.raw-name }}
+          cp sqlite-ngt-cli raw/${{ matrix.cli-name }}
 
       # Upload the staged per-platform binary (js/bin/<platform>/) rather
       # than the tarball: the assemble-npm job merges all platforms into a
       # single tarball, and same-named tarballs from different matrix jobs
       # would overwrite each other in the merged artifact download.
+      # include-hidden-files is load-bearing: js/bin/<platform>/.libs/
+      # holds the vendored OpenMP runtime the npm tarball ships, and
+      # upload-artifact v4 silently drops hidden directories by default
+      # (v0.1.1 shipped an npm tarball whose extension could not load
+      # on any machine -- the vendored libgomp was dropped right here).
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -219,6 +250,7 @@ jobs:
             python/wheelhouse/*.whl
             js/bin
             raw/*
+          include-hidden-files: true
           if-no-files-found: error
 
   # Merges the per-platform staged binaries into ONE npm tarball (the
@@ -256,11 +288,37 @@ jobs:
             || { echo "::error::$T is missing bin/linux-x64/ngt.so"; exit 1; }
           tar -tzf "$T" | grep -q 'bin/linux-arm64/ngt.so' \
             || { echo "::error::$T is missing bin/linux-arm64/ngt.so"; exit 1; }
+          # The Linux binaries need the vendored, hash-renamed OpenMP
+          # runtime next to them ($ORIGIN/.libs): without it the
+          # extension cannot load on ANY machine, system libgomp or not.
+          # (The upload step sets include-hidden-files: true; this is the
+          # fail-closed check on top.  v0.1.1 shipped without them.)
+          tar -tzf "$T" | grep -q 'bin/linux-x64/.libs/' \
+            || { echo "::error::$T is missing bin/linux-x64/.libs (vendored libgomp dropped by the artifact round-trip?)"; exit 1; }
+          tar -tzf "$T" | grep -q 'bin/linux-arm64/.libs/' \
+            || { echo "::error::$T is missing bin/linux-arm64/.libs (vendored libgomp dropped by the artifact round-trip?)"; exit 1; }
           if tar -tzf "$T" | grep -q 'bin/darwin-arm64/ngt.dylib'; then
             echo "bundled: $(tar -tzf "$T" | grep -o 'bin/[^/]*/' | sort -u | tr '\n' ' ')"
           else
             echo "::warning::$T is missing bin/darwin-arm64/ngt.dylib (the best-effort macOS build may have failed)"
           fi
+
+      # Smoke-test the tarball that actually SHIPS.  The per-platform
+      # smoke tests in the build jobs install the tgz packed right next
+      # to the binary it staged (with .libs present), while the release
+      # carries the tarball packed HERE from the merged artifacts.
+      # v0.1.1 shipped broken exactly through that gap: the artifact
+      # round-trip dropped the hidden .libs directories and nothing ever
+      # installed the assembled result.
+      - name: Smoke test the assembled tarball
+        run: |
+          mkdir -p /tmp/npmtest
+          cd /tmp/npmtest
+          npm init -y >/dev/null
+          TGZ=$(ls "$GITHUB_WORKSPACE"/js/sqlite-ngt-*.tgz)
+          npm install --no-audit --no-fund "$TGZ" better-sqlite3
+          node "$GITHUB_WORKSPACE/test/npm-smoke.js" better-sqlite3
+          node "$GITHUB_WORKSPACE/test/npm-smoke.js" node:sqlite
 
       - uses: actions/upload-artifact@v4
         with:
@@ -424,7 +482,7 @@ jobs:
           # and upload-artifact v4 keeps only the least common ancestor
           # (js/) in the artifact — so after the merge download the tarball
           # sits at the dist/ root, not under dist/js/.
-          for f in dist/python/wheelhouse/*.whl dist/*.tgz dist/raw/*.so dist/raw/*.dylib; do
+          for f in dist/python/wheelhouse/*.whl dist/*.tgz dist/raw/*.so dist/raw/*.dylib dist/raw/sqlite-ngt-cli-*; do
             [ -e "$f" ] && FILES="$FILES $f"
           done
           [ -n "$FILES" ] || { echo "::error::no release assets found in the tag-run artifacts"; exit 1; }
@@ -444,6 +502,10 @@ jobs:
           fi
           cat > /tmp/notes.md <<'EOF'
           Prebuilt binaries for sqlite-ngt @TAG@.
+
+          Note: the npm tarball attached to v0.1.1 lacks the vendored
+          OpenMP runtime on Linux — its extension cannot load on any
+          machine.  Use the tarball from this release (or later).
 
           ## Python wheels
 
@@ -486,6 +548,24 @@ jobs:
           loader picks the one matching the running platform.  The Linux
           binaries vendor their runtime library (libgomp); macOS needs
           `brew install libomp`.
+
+          ## Standalone CLI
+
+          `sqlite-ngt-cli-*` is a standard sqlite3 shell with this
+          extension built in — no `.load`, no OpenMP runtime, and no
+          requirement that the host SQLite can load extensions.  Download
+          the matching file, make it executable, run it:
+
+          ```sh
+          curl -LO <asset-url>
+          chmod +x sqlite-ngt-cli-*
+          ./sqlite-ngt-cli-* test.db "CREATE VIRTUAL TABLE t USING ngt(dim=3)"
+          ```
+
+          The Linux binaries' only dynamic dependency is glibc >= 2.39
+          (Ubuntu 24.04+, Debian 13+, Fedora 40+); the x86_64 binary
+          additionally requires an AVX2-capable CPU (Intel Haswell, 2013,
+          or newer).  The macOS binary runs on macOS 11+ Apple Silicon.
 
           ## Raw extension binaries
 

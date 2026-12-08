@@ -7,7 +7,7 @@ name = "sqlite-ngt"
 # Keep in sync with SQLITE_NGT_VERSION in src/sqlite3_ngt.cpp (bump both in the
 # same commit; the extension binary inside the wheel reports the same
 # version through ngt_version()).
-version = "0.1.1"
+version = "0.1.2"
 description = "NGT vector search for SQLite as a loadable extension"
 readme = "DESCRIPTION.md"
 license = {text = "MIT"}
@@ -30,3 +30,10 @@ packages = ["sqlite_ngt"]
 # from "ngt.so".
 [tool.setuptools.package-data]
 sqlite_ngt = ["*.so", "*.dylib", "*.dll"]
+
+# Optional host driver: apsw bundles its own SQLite, so it works even on
+# Pythons whose stdlib sqlite3 lacks extension loading (self-built Pythons
+# such as pyenv without libsqlite3-dev).  The base install stays
+# dependency-free; `pip install sqlite-ngt[apsw]` pulls apsw in alongside.
+[project.optional-dependencies]
+apsw = ["apsw"]

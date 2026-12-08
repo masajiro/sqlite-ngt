@@ -37,7 +37,8 @@ aarch64) and macOS (arm64) for each `v*` tag (the wheels are attached to
 the GitHub Release and published to PyPI):
 
 ```sh
-pip install apsw sqlite_ngt-<version>-<platform>.whl   # apsw recommended
+pip install sqlite-ngt[apsw]     # from PyPI: apsw installed alongside
+pip install apsw sqlite_ngt-<version>-<platform>.whl   # or a release wheel
 ```
 
 ```python
@@ -88,6 +89,25 @@ With `node:sqlite`, create the connection as `new DatabaseSync(path,
 { allowExtension: true })`.  Linux tarballs vendor their runtime library
 (libgomp); macOS needs `brew install libomp`.  Windows is not supported.
 
+### Standalone CLI
+
+The release assets also carry `sqlite-ngt-cli-<platform>` (Linux
+x86_64/aarch64, macOS Apple Silicon): a standard sqlite3 shell with this
+extension built in.  There is no `.load`, no OpenMP runtime to install,
+and no requirement that the host SQLite can load extensions — download
+one file and run:
+
+```sh
+curl -LO <release-asset-url>
+chmod +x sqlite-ngt-cli-*
+./sqlite-ngt-cli-* test.db "CREATE VIRTUAL TABLE t USING ngt(dim=3)"
+```
+
+The Linux binaries' only dynamic dependency is glibc >= 2.39 (Ubuntu
+24.04+, Debian 13+, Fedora 40+); the x86_64 binary additionally requires
+an AVX2-capable CPU (as above).  The CLI still loads other extensions
+with `.load` normally.
+
 ## Build
 
 Requirements: C++17 compiler (g++/clang), CMake >= 3.10, and OpenMP.  No
@@ -98,6 +118,7 @@ segfaults on some x86_64 VMs) is gone entirely.
 ```sh
 make            # builds NGT (static), then ngt.so
 make sqlite3    # builds a test sqlite3 shell (optional but convenient)
+make cli        # builds the standalone sqlite-ngt CLI (see Install above)
 make test       # runs the test suite
 ```
 
@@ -273,8 +294,8 @@ Notes:
   edge-size pair that collapses to one edge per node, returning wrong
   K:1 answers).  The extension detects that signature after optimizing
   and after restoring an index cache, and restores sane coefficients —
-  small optimize=1/osnng tables answer exactly like optimize=0 (fixed
-  in 0.8.1; existing caches are repaired on load).
+  small optimize=1/osnng tables answer exactly like optimize=0 (existing
+  caches are repaired on load).
 
 ### Scalar functions
 

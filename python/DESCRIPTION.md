@@ -8,7 +8,7 @@ This wheel bundles one prebuilt extension binary for the platform in the
 wheel tag.  Load it into any SQLite connection that can load extensions:
 
 ```python
-import apsw, sqlite_ngt        # apsw: pip install apsw
+import apsw, sqlite_ngt        # pip install sqlite-ngt[apsw] brings apsw in
 
 conn = apsw.Connection("app.db")
 sqlite_ngt.load(conn)
@@ -22,8 +22,10 @@ rows = cur.execute("SELECT rowid FROM items(?, '{K: 10, epsilon: 0.3}')",
 ```
 
 The stdlib `sqlite3` module works the same way when it supports extension
-loading (`conn.enable_load_extension(True)`); self-built Pythons often do
-not, in which case the `load()` call raises with a hint to use apsw.
+loading (`conn.enable_load_extension(True)`); self-built Pythons (e.g. pyenv
+without libsqlite3-dev) often do not.  `pip install sqlite-ngt[apsw]`
+installs the apsw driver alongside — apsw bundles its own SQLite, so it
+always supports extension loading.
 
 Wheel contents: Python glue only (Apache-2.0 for the bundled NGT library,
 see ngt/LICENSE in the source repository); on Linux the runtime libraries

@@ -1054,6 +1054,42 @@ OUT=$(run_sql "$DB1" "SELECT ngt_dim('abc');")
 check_match "ngt_dim: invalid input rejected" "cannot parse vector text" "$OUT"
 
 # -----------------------------------------------------------------------
+echo "== standalone CLI: statically registered extension =="
+# The release CLI (make cli) links the extension in through
+# sqlite3_auto_extension (the -DSQLITE_EXTRA_INIT hook in
+# src/ngt_cli_init.cpp): no .load, and it works on any SQLite including
+# hosts that cannot load extensions.  Built only by `make cli`, so the
+# section is skipped when the binary has not been built.
+if [ -x ./sqlite-ngt-cli ]; then
+  cp ./sqlite-ngt-cli "$NGT_TMPDIR/sqlite-ngt-cli"
+  CLI="$NGT_TMPDIR/sqlite-ngt-cli"
+
+  run_sql_cli() {
+    # Like run_sql but with no .load -- the CLI has the extension in.
+    printf '%s\n' "$2" > "$TMP_SQL"
+    "$CLI" "$1" ".read $TMP_SQL" 2>&1
+  }
+
+  rm -f "$DB1"
+  OUT=$(run_sql_cli "$DB1" "
+CREATE VIRTUAL TABLE t USING ngt(dim=3);
+INSERT INTO t(rowid, vec) VALUES (1,'[1,0,0]');
+")
+  check "cli: create/insert with no .load" "" "$OUT"
+
+  # A fresh process (and connection) sees the static registration too.
+  OUT=$(run_sql_cli "$DB1" "
+SELECT rowid, distance FROM t WHERE t MATCH '[1,0,0]' LIMIT 1;
+")
+  check "cli: MATCH query on a fresh connection" "1|0.0" "$OUT"
+
+  OUT=$(run_sql_cli "$DB1" "SELECT ngt_version();")
+  check_match "cli: scalar functions registered" "sqlite-ngt" "$OUT"
+else
+  echo "== standalone CLI: binary absent (make cli builds it), skipped =="
+fi
+
+# -----------------------------------------------------------------------
 echo
 echo "----------------------------------------"
 if [ "$FAIL" -eq 0 ]; then
