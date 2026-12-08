@@ -1,6 +1,6 @@
 {
   "name": "sqlite-ngt",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "NGT vector search for SQLite as a loadable extension",
   "license": "MIT",
   "main": "index.js",
