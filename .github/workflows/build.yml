@@ -355,7 +355,7 @@ jobs:
       - name: Check the artifacts with twine
         run: |
           pip install --quiet twine
-          ls -l dist/python/wheelhouse/ dist/js/ dist/raw/
+          ls -l dist/python/wheelhouse/ dist/*.tgz dist/raw/
           twine check --strict dist/python/wheelhouse/*
 
   # A release (created manually after the rehearsal looks good) promotes
@@ -405,7 +405,7 @@ jobs:
       - name: Check the artifacts with twine
         run: |
           pip install --quiet twine
-          ls -l dist/python/wheelhouse/ dist/js/ dist/raw/
+          ls -l dist/python/wheelhouse/ dist/*.tgz dist/raw/
           twine check --strict dist/python/wheelhouse/*
 
       - uses: pypa/gh-action-pypi-publish@release/v1
@@ -420,7 +420,11 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           FILES=""
-          for f in dist/python/wheelhouse/*.whl dist/js/*.tgz dist/raw/*.so dist/raw/*.dylib; do
+          # The npm-tgz artifact is uploaded from path js/sqlite-ngt-*.tgz,
+          # and upload-artifact v4 keeps only the least common ancestor
+          # (js/) in the artifact — so after the merge download the tarball
+          # sits at the dist/ root, not under dist/js/.
+          for f in dist/python/wheelhouse/*.whl dist/*.tgz dist/raw/*.so dist/raw/*.dylib; do
             [ -e "$f" ] && FILES="$FILES $f"
           done
           [ -n "$FILES" ] || { echo "::error::no release assets found in the tag-run artifacts"; exit 1; }
@@ -537,4 +541,4 @@ jobs:
   #     - uses: actions/setup-node@v4
   #       with:
   #         node-version: '24'
-  #     - run: npm publish dist/js/sqlite-ngt-*.tgz
+  #     - run: npm publish dist/sqlite-ngt-*.tgz

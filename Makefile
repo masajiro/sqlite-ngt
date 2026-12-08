@@ -59,6 +59,20 @@ NGT_EXT_ARCH ?= -mavx2
 NGT_CMAKE_EXTRA += -DNGT_AVX2=ON
 endif
 
+# aarch64: pin NGT to the universal ARMv8-A baseline the same way.  NGT's
+# default -march=native bakes the build runner's optional extensions (SVE
+# on newer CI runners) into the shipped binaries, which SIGILLs on the
+# much larger population of non-SVE aarch64 CPUs (Graviton2, Ampere
+# Altra, ...; release 0.1.0 shipped such a wheel and crashed there).
+# NGT_AVX_DISABLED=ON selects NGT's own ARM64 branch, which drops the
+# march flag entirely (-O3 -ffast-math -DNDEBUG): GCC then targets plain
+# ARMv8-A and still auto-vectorizes to its mandatory NEON/ASIMD.  On ARM
+# the flag gates only x86 AVX code paths (__AVX2__ is never defined
+# there), so NGT's behavior is unchanged.  See docs/decisions.md (#30).
+ifeq ($(shell uname -m),aarch64)
+NGT_CMAKE_EXTRA += -DNGT_AVX_DISABLED=ON
+endif
+
 .PHONY: all libngt sqlite3 test wheel npm-pack clean
 
 all: ngt.so
